@@ -16,6 +16,9 @@ return Application::configure(basePath: dirname(__DIR__))
         commands: __DIR__.'/../routes/console.php',
         health: '/up',
     )
+    ->withCommands([
+        \App\Domains\Contact\Import\Console\RecoverStuckImports::class,
+    ])
     ->withMiddleware(function (Middleware $middleware) {
         $middleware->throttleApi();
         $middleware->validateCsrfTokens(except: [

@@ -27,3 +27,6 @@ Schedule::job(UpdateAddressBooks::class, 'hourly');
 Schedule::job(ProcessScheduledContactReminders::class, 'minutes', 1);
 Schedule::job(CleanSyncToken::class, 'daily');
 Schedule::job(CleanLogs::class, 'daily');
+if (config('import.enabled')) {
+    Schedule::command('imports:recover-stuck', 'everyFiveMinutes');
+}

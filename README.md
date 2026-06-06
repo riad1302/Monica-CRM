@@ -20,6 +20,12 @@
   <a href="https://github.com/monicahq/monica/issues/new?assignees=&amp;labels=bug&amp;template=bug_report.md">Bug report</a>
 </p>
 
+> [!NOTE]
+> **Envobyte assignment (branch `envobyte-assignment`):** a Reliable Background Import System for
+> contacts (queued batch processing, progress-tracking API, error isolation, idempotency, recovery,
+> and observability). See **[IMPORT_SYSTEM.md](IMPORT_SYSTEM.md)** for the approach, ADRs, trade-offs,
+> and test instructions.
+
 ## Monica is an open source personal relationship management system, that lets you document your life.
 
 > [!WARNING]
