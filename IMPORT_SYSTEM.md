@@ -148,39 +148,7 @@ Details for each step are expanded in [§2](#2-target-architecture)–[§6](#6-c
 
 ---
 
-## 1. Problem analysis — the current import flow
-
-Monica today has **no CSV import and no user-facing "import contacts" page**. The only import path
-is **CardDAV/vCard**, and it works like this:
-
-| Step | File | Behaviour |
-|------|------|-----------|
-| A CardDAV client `PUT`s a vCard | `app/Domains/Contact/Dav/...` | One HTTP request = one card |
-| vCard string is parsed | `app/Domains/Contact/Dav/Services/ReadVObject.php` | Sabre VObject |
-| Card routed to importers | `app/Domains/Contact/Dav/Services/ImportVCard.php` | `ImportVCardResource` subclasses (`ImportContact`, `ImportContactInformation`, `ImportAddress`, …) |
-| Contact persisted | `ImportVCard::processEntryCard()` | Synchronous, inside the request |
-
-**Issues with using this as a bulk importer (some not mentioned in the brief):**
-
-1. **Synchronous & per-request.** `ImportVCard::execute()` runs inside the HTTP request. A
-   500-row file means 500 sequential DB-heavy operations → request timeout well before completion.
-2. **No progress, no persistence of state.** The caller gets a spinner. There is no record of
-   "how many done / how many failed / is it still running".
-3. **No batching / memory ceiling.** A large file is held and processed in one pass.
-4. **Error handling is all-or-nothing per card** and errors are returned inline, never stored, so
-   they cannot be reviewed or downloaded later.
-5. **No idempotency / no recovery.** Re-uploading the same file silently duplicates work; a crash
-   mid-import leaves no way to detect or resume.
-6. **`ImportVCard` caches importers in a `static` property** (`self::$importers`) — fine per request,
-   a subtle foot-gun across many jobs in one worker process (state leaks between tenants if not reset).
-
-So this assignment is effectively **greenfield**: we build a new, observable, queued import pipeline
-and **reuse the existing per-field creation services** (`CreateContact`, contact-information creation,
-and the existing `ImportVCard` service for vCard files) so we don't duplicate domain logic.
-
----
-
-## 2. Target architecture
+## 1. Target architecture
 
 ```
 POST /api/import (multipart)
@@ -215,7 +183,7 @@ Key design points:
 
 ---
 
-## 3. Database schema
+## 2. Database schema
 
 ### `import_jobs`
 
@@ -263,7 +231,7 @@ comes from this table.
 
 ---
 
-## 4. API
+## 3. API
 
 All routes are under `auth:sanctum`, ability-guarded (`read`/`write`), and behind the feature flag.
 
@@ -280,7 +248,7 @@ Response shapes match the brief's samples (see `ImportJobResource`).
 
 ---
 
-## 5. Batch processing & error isolation
+## 4. Batch processing & error isolation
 
 - Batch size is **`config('import.batch_size')`, default 50** — see [ADR-5](#adr-5--batch-size--50).
 - Within `ProcessImportBatch`, each row is processed in its own `try/catch`:
@@ -308,7 +276,7 @@ $importJob->errors()->orderBy('row_number')->lazy()->each(function ($e) use ($ou
 
 ---
 
-## 6. Concurrency & idempotency
+## 5. Concurrency & idempotency
 
 - **Duplicate uploads.** On upload we compute **SHA-256 of the file content**. If a *non-failed*
   import for the same `(account_id, vault_id, file_hash)` exists within
@@ -327,7 +295,7 @@ $importJob->errors()->orderBy('row_number')->lazy()->each(function ($e) use ($ou
 
 ---
 
-## 7. Observability & alerting
+## 6. Observability & alerting
 
 **Metrics to emit** (counters/histograms — wire to StatsD/Prometheus):
 `import.started`, `import.completed`, `import.failed`, `import.cancelled`, `import.row.failed`,
@@ -355,74 +323,7 @@ A row returned ⇒ page the team (e.g. a scheduled job that runs this and posts 
 
 ---
 
-## 8. Architecture Decision Records
-
-### ADR-1 — Database for progress tracking (vs Redis)
-**Decision:** store progress in `import_jobs` (MySQL). **Why:** progress must survive worker
-restarts, be queryable for the list/recovery/alerting SQL, and be transactional with status changes.
-The detail endpoint reads a single indexed row (<50ms), so DB load is negligible. Redis would add a
-second source of truth and a sync problem. **Cost:** counter writes hit the DB; mitigated by atomic
-`increment()` once per *batch* (not per row) where possible and per-row only for the failure counter.
-
-### ADR-2 — Store the raw file on disk, not in the database
-**Decision:** keep the upload on the configured filesystem disk (`local` in dev, S3 in prod) and only
-store `file_disk`/`file_path`. **Why:** a 50k-row CSV is megabytes; BLOBs bloat the table, backups,
-and replication. Disk/S3 is the right tier. The brief explicitly invites this question.
-
-### ADR-3 — Parse once in orchestrator vs stream per batch
-**Decision:** the orchestrator parses the file once and ships row payloads into batch jobs.
-**Why:** avoids N re-reads of a large file and lets us delete the upload sooner. **Trade-off:** the
-orchestrator must read the file once into chunks (bounded memory via a generator + `array_chunk` of
-50). For *very* large files (10×), the alternative is storing parsed rows in a staging table and
-having batches read row-ranges — noted as the scale-out path below.
-
-### ADR-4 — Per-row errors in a child table, not only a JSON column
-**Decision:** `import_job_errors` table + a small JSON *sample* on `import_jobs`. **Why:** errors must
-be **paginated** and **downloadable with original row data**; an unbounded JSON column can't be paged,
-indexed, or appended concurrently without read-modify-write races. The JSON sample keeps the hot
-detail endpoint single-row and fast.
-
-### ADR-5 — Batch size = 50
-**Decision:** default 50 rows/batch, configurable. **Why:** balances per-job overhead (too small =
-queue churn, too many `job_batches` rows) against memory and blast radius (too large = more work lost
-on a crash, longer to react to cancel). 50 keeps each job well under typical memory limits and gives
-progress granularity of ~10% on a 500-row file. Tunable via `IMPORT_BATCH_SIZE`.
-
-### ADR-6 — Idempotency via content hash
-**Decision:** SHA-256 of file content within a time window. **Why:** rename-proof and
-collision-resistant vs filename+size+date. Windowed + disable-able so legitimate re-imports are still
-possible. Returns 409 with the existing job rather than silently dropping or duplicating.
-
----
-
-## 9. Production awareness
-
-- **10× scale (millions of contacts, huge files):** move parsed rows to a **staging table** and have
-  batches read row-ranges (removes the orchestrator's single-read), shard the import queue per
-  account, and cap concurrent imports per account. The interfaces (`ContactImportParser`,
-  `ImportContactRow`) make this swap local.
-- **Rollback:** flip `IMPORT_ENABLED=false` — routes 404, no jobs dispatch. The two migrations are
-  additive and reversible (`down()` drops the tables); no existing schema is touched.
-- **Debugging a stuck import:** `GET /api/import/:id` → check `heartbeat_at`; inspect `job_batches`
-  by `batch_id`; `php artisan imports:recover-stuck --dry-run` lists candidates; failed batch jobs are
-  in `failed_jobs`.
-- **Easy to remove:** all code lives under `app/Domains/Contact/Import/`, the HTTP layer under
-  `App\Domains\Contact\Import\Api`, two migrations, one config file, and a guarded route block.
-
----
-
-## 10. Assumptions
-
-- The import targets a **vault**, so `vault_id` is required on upload and the user must be a vault
-  editor (reusing Monica's existing permission services).
-- CSV header is **`name,email,phone`** (and tolerant of `first_name`/`last_name`); a `name` is the
-  minimum required field. vCard files reuse Monica's existing `ImportVCard` service per card.
-- "Row" = one contact (one CSV data row / one `VCARD`).
-- Estimated-remaining is a simple linear projection from elapsed time and processed ratio.
-
----
-
-## 11. Running the tests
+## 7. Running the tests
 
 The test suite uses the `testing` connection (SQLite by default). Prepare it once, then run:
 
@@ -449,7 +350,7 @@ and stuck-import recovery. Jobs run synchronously in tests (`QUEUE_CONNECTION=sy
 
 ---
 
-## 12. File map
+## 8. File map
 
 ```
 config/import.php                                          # feature flag + tunables
