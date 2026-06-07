@@ -6,6 +6,148 @@
 
 ---
 
+## 0. Quick start — running the project & this feature
+
+### 0.1 Requirements
+
+| Tool | Version | Notes |
+|------|---------|-------|
+| PHP | `^8.3` | see `composer.json` |
+| Composer | 2.x | PHP deps |
+| Node + Yarn | Node 18+ | front-end assets |
+| Database | MySQL 8 / MariaDB / SQLite | SQLite is fine for local + tests |
+| Queue driver | database / redis | **required** — imports run on the queue |
+
+### 0.2 First-time setup
+
+```bash
+# 1. install dependencies
+composer install
+yarn install && yarn run build
+
+# 2. environment
+cp .env.example .env
+php artisan key:generate
+
+# 3. configure DB + queue in .env, then create the schema
+php artisan migrate
+
+# (optional) seed demo data
+php artisan db:seed
+```
+
+Relevant `.env` keys for this feature (all have safe defaults — see `config/import.php`):
+
+```dotenv
+QUEUE_CONNECTION=database     # MUST be a real queue (not "sync") to get async imports
+IMPORT_ENABLED=true           # master feature flag; false => routes 404, nothing dispatched
+IMPORT_BATCH_SIZE=50          # rows per batch job
+IMPORT_MAX_FILE_SIZE_KB=20480 # 20 MB upload cap
+IMPORT_DISK=local             # where raw uploads are stored (local in dev, s3 in prod)
+IMPORT_DUPLICATE_WINDOW_MINUTES=1440
+IMPORT_STUCK_AFTER_MINUTES=30
+```
+
+### 0.3 Running it (three processes)
+
+The import system is **asynchronous**, so a queue worker and the scheduler must be running
+alongside the web server — otherwise uploads stay `pending` forever.
+
+```bash
+# terminal 1 — web server / API
+php artisan serve
+
+# terminal 2 — queue worker (processes the import jobs & batches)
+php artisan queue:work
+
+# terminal 3 — scheduler (drives imports:recover-stuck every 5 min)
+php artisan schedule:work
+```
+
+> Production uses the standard Monica Docker image / Horizon; the three concerns above map to the
+> web container, the queue worker, and the cron container.
+
+### 0.4 Smoke-test an import end to end
+
+```bash
+# start an import (multipart upload)
+curl -s -X POST http://localhost:8000/api/import \
+  -H "Authorization: Bearer <SANCTUM_TOKEN>" \
+  -F "file=@contacts.csv" \
+  -F "vault_id=<VAULT_UUID>" | jq
+
+# poll status (fast, single-row read)
+curl -s http://localhost:8000/api/import/<IMPORT_ID> \
+  -H "Authorization: Bearer <SANCTUM_TOKEN>" | jq '.data | {status, processed_rows, failed_rows, total_rows}'
+
+# download the failed rows once finished
+curl -s http://localhost:8000/api/import/<IMPORT_ID>/errors.csv \
+  -H "Authorization: Bearer <SANCTUM_TOKEN>" -o contacts-errors.csv
+```
+
+A minimal `contacts.csv`:
+
+```csv
+name,email,phone
+Ada Lovelace,ada@example.com,+15550001
+Grace Hopper,grace@example.com,+15550002
+```
+
+---
+
+## 0.5 What changed in this assignment (changeset summary)
+
+Everything is **additive** and isolated under `app/Domains/Contact/Import/` behind the
+`IMPORT_ENABLED` flag — no existing schema or behaviour is modified. Rollback = flip the flag.
+
+| Area | Added |
+|------|-------|
+| **Config** | `config/import.php` — feature flag + all tunables |
+| **Migrations** | `import_jobs`, `import_job_errors` (additive, reversible `down()`) |
+| **Models** | `app/Models/ImportJob.php`, `app/Models/ImportJobError.php` |
+| **Parsers** | `CsvContactParser`, `VCardContactParser` behind `ContactImportParser` + `ParserFactory` |
+| **Jobs** | `ProcessContactImport` (orchestrator) + `ProcessImportBatch` (per-50-row worker) |
+| **Services** | `StartContactImport`, `CancelContactImport`, `ImportContactRow`, `GenerateImportErrorCsv` |
+| **HTTP API** | `ImportController` + `StoreImportRequest` + `ImportJobResource` / `ImportJobErrorResource` |
+| **Console** | `imports:recover-stuck` (scheduled every 5 min) for crash recovery |
+| **Routes** | guarded block in `routes/api.php`; schedule entry in `routes/console.php` |
+| **Tests** | `tests/Unit/Domains/Contact/Import/**` (19 passing) |
+
+A full file map is in [§12](#12-file-map).
+
+---
+
+## 0.6 How an import job is handled (lifecycle)
+
+```
+pending ──► processing ──┬─► completed   (all batches ran; some rows may have failed)
+                         ├─► failed      (a batch threw, or every row failed)
+                         └─► cancelled   (user cancelled; in-flight batch stops at next row)
+```
+
+1. **Upload (`POST /api/import`)** — `StoreImportRequest` validates the file/vault, `StartContactImport`
+   stores the raw file on disk, computes a SHA-256 (duplicate guard → 409), does a quick row count,
+   writes an `ImportJob` in `pending`, and dispatches `ProcessContactImport`. Returns **201 in <500ms**;
+   no contact rows are touched yet.
+2. **Orchestrate (`ProcessContactImport`)** — parses the file once, chunks rows into groups of
+   `IMPORT_BATCH_SIZE` (50), and dispatches a `Bus::batch([...ProcessImportBatch])` with
+   `then`/`catch`/`finally` callbacks. Stamps `started_at`, `batch_id`, status → `processing`.
+3. **Process batches (`ProcessImportBatch` × M)** — each job processes 50 rows. **Per-row `try/catch`**:
+   valid rows → `ImportContactRow` creates the contact (+ email/phone) and `processed_rows++`; invalid
+   rows → an `import_job_errors` row (with the original `raw` data) and `failed_rows++`. Counters use
+   **atomic SQL increments**; each batch updates `heartbeat_at`. A bad row never fails the batch — only a
+   thrown (infrastructure) error does, which cancels the remaining batches.
+4. **Finalize** — the batch `then`/`catch` sets the terminal status and `completed_at`.
+   `failed_rows === total_rows` ⇒ `failed`, otherwise `completed`.
+5. **Observe** — `GET /api/import/:id` reads only the single `import_jobs` row (**<50ms**) for live
+   progress; `GET /api/import/:id/errors[.csv]` paginate/stream the per-row failures.
+6. **Cancel / recover** — `POST /api/import/:id/cancel` cancels the Bus batch; the scheduled
+   `imports:recover-stuck` fails imports whose `heartbeat_at` is older than `IMPORT_STUCK_AFTER_MINUTES`.
+
+Details for each step are expanded in [§2](#2-target-architecture)–[§6](#6-concurrency--idempotency).
+
+---
+
 ## 1. Problem analysis — the current import flow
 
 Monica today has **no CSV import and no user-facing "import contacts" page**. The only import path
